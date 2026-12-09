@@ -126,6 +126,25 @@ Connector::Connector(Context& context, std::shared_ptr<FilesystemAdapter> filesy
     if (model.getTransactionStore()) {
         unsigned int txNrLatest = (txNrEnd + MAX_TX_CNT - 1) % MAX_TX_CNT; //txNr of the most recent tx on flash
         transaction = model.getTransactionStore()->getTransaction(connectorId, txNrLatest); //returns nullptr if txNrLatest does not exist on flash
+        if (transaction && !transaction->isSilent()
+                && transaction->getStartSync().getOpNr() == 0
+                && transaction->getIdTag()[0] == '\0') {
+            //blank placeholder from an interrupted createTransaction() (issue #455):
+            //it never starts and would occupy the connector forever, because
+            //beginTransaction() bails out on a recovered transaction. Discard it
+            //the same way allocateTransaction() does
+            bool removed = model.getTransactionStore()->remove(connectorId, txNrLatest);
+            if (removed) {
+                if (txNrFront == txNrEnd) {
+                    txNrFront = txNrLatest;
+                }
+                txNrEnd = txNrLatest;
+                transaction = nullptr;
+                MO_DBG_WARN("discarded blank placeholder transaction %u-%u", connectorId, txNrLatest);
+            } else {
+                MO_DBG_ERR("memory corruption");
+            }
+        }
     } else {
         MO_DBG_ERR("must initialize TxStore before Connector");
     }
@@ -563,8 +582,17 @@ std::shared_ptr<Transaction> Connector::allocateTransaction() {
         txr = (txr + MAX_TX_CNT - 1) % MAX_TX_CNT; //decrement by 1
 
         auto tx = model.getTransactionStore()->getTransaction(connectorId, txr);
-        //check if dangling silent tx, aborted tx, or corrupted entry (tx == null)
-        if (!tx || tx->isSilent() || (tx->isAborted() && MO_TX_CLEAN_ABORTED)) {
+        //check if dangling silent tx, aborted tx, corrupted entry (tx == null),
+        //or a blank placeholder: createTransaction() commits the empty tx object
+        //to flash before the caller fills it in (idTag, start opNr). A device
+        //reset in between leaves a tx that never starts and blocks the connector
+        //(issue #455). Such a tx has neither a start opNr nor an idTag; a real
+        //tx that was authorized before the reset does have an idTag.
+        bool isPlaceholder = tx
+                             && !tx->isSilent()
+                             && tx->getStartSync().getOpNr() == 0
+                             && tx->getIdTag()[0] == '\0';
+        if (!tx || tx->isSilent() || (tx->isAborted() && MO_TX_CLEAN_ABORTED) || isPlaceholder) {
             //yes, remove
             bool removed = true;
             if (auto mService = model.getMeteringService()) {

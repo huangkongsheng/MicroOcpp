@@ -6,6 +6,7 @@
 #include <MicroOcpp/Core/Connection.h>
 #include <MicroOcpp/Core/Context.h>
 #include <MicroOcpp/Model/Model.h>
+#include <MicroOcpp/Model/Transactions/TransactionStore.h>
 #include <MicroOcpp/Core/Configuration.h>
 #include <MicroOcpp/Operations/BootNotification.h>
 #include <MicroOcpp/Operations/StatusNotification.h>
@@ -93,6 +94,44 @@ TEST_CASE( "Transaction safety" ) {
         setConnectorPluggedInput([] () {return true;});
         loop();
         REQUIRE(!ocppPermitsCharge());
+        mocpp_deinitialize();
+    }
+
+    SECTION("Blank placeholder 01 - reset during tx creation") {
+        MO_DBG_DEBUG("Blank placeholder 01");
+        loop();
+
+        //reproduce issue #455: createTransaction() commits the empty tx object
+        //to flash before the caller fills it in (idTag, start opNr). A device
+        //reset in between leaves a tx file that loads back on the next boot
+        auto store = getOcppContext()->getModel().getTransactionStore();
+
+        //place the placeholder behind all txs on flash, like the crash window does
+        unsigned int txr = 0;
+        while (txr < MO_TXRECORD_SIZE && store->getTransaction(1, txr) != nullptr) {
+            txr++;
+        }
+        REQUIRE( txr < MO_TXRECORD_SIZE ); //store not full
+        REQUIRE( store->createTransaction(1, txr) != nullptr ); //connectorId 1 = OCPP_ID_OF_CONNECTOR
+
+        mocpp_deinitialize(); //reset before the placeholder gets populated
+    }
+
+    SECTION("Blank placeholder 02 - recovery") {
+        MO_DBG_DEBUG("Blank placeholder 02");
+
+        setConnectorPluggedInput([] () {return true;});
+        loop();
+        REQUIRE(!ocppPermitsCharge());
+
+        beginTransaction("mIdTag");
+        loop();
+        REQUIRE(ocppPermitsCharge()); //connector unblocked after the reset
+
+        endTransaction();
+        loop();
+        REQUIRE(!ocppPermitsCharge());
+
         mocpp_deinitialize();
     }
 
